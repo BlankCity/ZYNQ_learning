@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<wave_config>
+   <wave_state>
+   </wave_state>
+   <db_ref_list>
+      <db_ref path="led_test1_behav.wdb" id="1">
+         <top_modules>
+            <top_module name="glbl" />
+            <top_module name="led_test1" />
+         </top_modules>
+      </db_ref>
+   </db_ref_list>
+   <zoom_setting>
+      <ZoomStartTime time="130,353,476.666 ns"></ZoomStartTime>
+      <ZoomEndTime time="130,359,456.667 ns"></ZoomEndTime>
+      <Cursor1Time time="130,358,460.000 ns"></Cursor1Time>
+   </zoom_setting>
+   <column_width_setting>
+      <NameColumnWidth column_width="259"></NameColumnWidth>
+      <ValueColumnWidth column_width="114"></ValueColumnWidth>
+   </column_width_setting>
+   <WVObjectSize size="8" />
+   <wvobject type="logic" fp_name="/led_test1/clk">
+      <obj_property name="ElementShortName">clk</obj_property>
+      <obj_property name="ObjectShortName">clk</obj_property>
+   </wvobject>
+   <wvobject type="logic" fp_name="/led_test1/rst_n">
+      <obj_property name="ElementShortName">rst_n</obj_property>
+      <obj_property name="ObjectShortName">rst_n</obj_property>
+   </wvobject>
+   <wvobject type="array" fp_name="/led_test1/led">
+      <obj_property name="ElementShortName">led[3:0]</obj_property>
+      <obj_property name="ObjectShortName">led[3:0]</obj_property>
+      <obj_property name="isExpanded"></obj_property>
+   </wvobject>
+   <wvobject type="logic" fp_name="/led_test1/u_led/sys_clk">
+      <obj_property name="ElementShortName">sys_clk</obj_property>
+      <obj_property name="ObjectShortName">sys_clk</obj_property>
+   </wvobject>
+   <wvobject type="logic" fp_name="/led_test1/u_led/rst_n">
+      <obj_property name="ElementShortName">rst_n</obj_property>
+      <obj_property name="ObjectShortName">rst_n</obj_property>
+   </wvobject>
+   <wvobject type="array" fp_name="/led_test1/u_led/timer_cnt">
+      <obj_property name="ElementShortName">timer_cnt[31:0]</obj_property>
+      <obj_property name="ObjectShortName">timer_cnt[31:0]</obj_property>
+   </wvobject>
+   <wvobject type="array" fp_name="/led_test1/u_led/LED_NUM">
+      <obj_property name="ElementShortName">LED_NUM[31:0]</obj_property>
+      <obj_property name="ObjectShortName">LED_NUM[31:0]</obj_property>
+   </wvobject>
+   <wvobject type="array" fp_name="/led_test1/u_led/CNT_MAX">
+      <obj_property name="ElementShortName">CNT_MAX[31:0]</obj_property>
+      <obj_property name="ObjectShortName">CNT_MAX[31:0]</obj_property>
+   </wvobject>
+</wave_config>
