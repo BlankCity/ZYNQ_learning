@@ -34,6 +34,7 @@
 | Q16 | 写一个 PLL testbench 并验证 clk_out4 频率 | 仿真 | 2026-12-11 |
 | Q17 | module、例化是什么意思？分析 ram_test 代码 | Verilog 语法 | 2026-12-21 |
 | Q18 | 例化之前的控制代码是怎么设计出来的？思路是什么？ | Verilog 语法 | 2026-12-21 |
+| Q19 | 用了 IP 之后怎么知道怎么例化？端口从哪看？ | Vivado 工具链 | 2026-12-23 |
 
 ---
 
@@ -1621,5 +1622,79 @@ end
 ```
 
 **学习建议**：练"看代码 → 逆推时序表"，再和 ILA 波形对比。
+
+---
+
+### Q19. 用了 IP 之后怎么知道怎么例化？端口从哪看？
+
+**最直接：看 `.veo` 例化模板**
+
+生成 IP 后，Vivado 会在 gen 目录生成 `.veo` 文件：
+
+```
+RAM_test.gen/sources_1/ip/ram_ip/ram_ip.veo
+```
+
+内容（可直接复制）：
+
+```verilog
+ram_ip your_instance_name (
+  .clka(clka),    // input wire clka
+  .wea(wea),      // input wire [0 : 0] wea
+  .addra(addra),  // input wire [8 : 0] addra
+  .dina(dina),    // input wire [15 : 0] dina
+  .clkb(clkb),    // input wire clkb
+  .addrb(addrb),  // input wire [8 : 0] addrb
+  .doutb(doutb)   // output wire [15 : 0] doutb
+);
+```
+
+注释里有方向 + 位宽，这就是需要的全部信息。
+
+**其他方法**
+
+| 方法 | 位置 |
+|---|---|
+| `_stub.v`（权威端口声明） | `gen/sources_1/ip/<ip>/<ip>_stub.v`，module 头 + input/output 声明 |
+| GUI Sources 面板 | 双击 IP 看 module 头部 |
+| IP 配置窗口 | Summary / Ports 标签 |
+| Open IP Example Design | 右键 IP 生成带例化的示例工程 |
+
+**端口由 IP 配置决定**
+
+RAM IP 配置：Simple Dual Port、Write Width 16、Depth 512、Enable A/B = 否
+
+| 配置项 | 对应端口 |
+|---|---|
+| Simple Dual Port | A 口写 clka/wea/addra/dina + B 口读 clkb/addrb/doutb |
+| Width 16 | dina[15:0] |
+| Depth 512 (2^9) | addra[8:0], addrb[8:0] |
+| Enable = 0 | 没有 ena/enb |
+
+改配置端口会变：
+
+| 改动 | 端口变化 |
+|---|---|
+| Enable Port Type = Use ENA Pin | 多 ena、enb |
+| True Dual Port | 两套读写 wea/dina/douta + web/dinb/doutb |
+| 输出寄存器 | regcea/rsta 等 |
+| 改 ROM | 无 wea/dina |
+| Byte Write Enable | wea[1:0] |
+
+**陷阱**：`.veo` 里 `.clka(clka)` 第一个是端口名，括号里是示例信号名，必须换成自己模块里的信号，否则报未声明。
+
+**完整例化示例**
+
+```verilog
+ram_ip ram_ip_inst (
+  .clka  (clk),
+  .wea   (wea),
+  .addra (w_addr),
+  .dina  (w_data),
+  .clkb  (clk),
+  .addrb (r_addr),
+  .doutb (r_data)
+);
+```
 
 ---
