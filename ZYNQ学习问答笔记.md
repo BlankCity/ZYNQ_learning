@@ -35,6 +35,9 @@
 | Q17 | module、例化是什么意思？分析 ram_test 代码 | Verilog 语法 | 2026-12-21 |
 | Q18 | 例化之前的控制代码是怎么设计出来的？思路是什么？ | Verilog 语法 | 2026-12-21 |
 | Q19 | 用了 IP 之后怎么知道怎么例化？端口从哪看？ | Vivado 工具链 | 2026-12-23 |
+| Q20 | RAM_test 的 testbench 怎么写？仿真能看到哪些信号？ | 仿真 | 2026-12-23 |
+| Q21 | testbench 的语法有哪些？通用模板 | 仿真 | 2026-12-24 |
+| Q22 | 时序约束和引脚约束是什么？怎么写？ | 时序约束 | 2026-12-24 |
 
 ---
 
@@ -1698,3 +1701,227 @@ ram_ip ram_ip_inst (
 ```
 
 ---
+
+---
+
+### Q20. RAM_test 的 testbench 怎么写？仿真能看到哪些信号？
+
+**核心概念**
+
+- 仿真必须写 testbench：testbench 提供 clk/rst_n 激励，否则 DUT 端口悬空都是 X，什么都动不起来。
+- ILA 是上板后的调试工具（嵌在芯片里，JTAG 抓内部信号），仿真阶段用不上；仿真器自动记录所有信号，比 ILA 更强大。
+- 仿真时能看到 DUT 内部所有信号（不只是输入输出），无需提前挑 probe。
+
+**testbench 文件位置**：`RAM_test.srcs/sim_1/new/ram_test.v`（模块名 tb_ram_test）
+
+核心写法：
+
+```verilog
+`timescale 1ns/1ps
+module tb_ram_test;
+    reg clk, rst_n;
+    ram_test u_dut (.clk(clk), .rst_n(rst_n));
+
+    initial clk = 0;
+    always #10 clk = ~clk;           // 50MHz
+
+    initial begin
+        rst_n = 0; #100; rst_n = 1;
+        #20000 $finish;
+    end
+
+    // 层级引用访问 DUT 内部信号
+    initial $display("w_addr=%0d", u_dut.w_addr);
+endmodule
+```
+
+**仿真实测输出（写满 512 个数据）**
+
+```
+[100000]    rst_n released
+cyc=510   w_addr=503 w_data=504 wea=1 r_addr=502 r_data=502
+cyc=518   w_addr=511 w_data=512 wea=1 r_addr=510 r_data=510
+cyc=519   w_addr=511 w_data=512 wea=0 r_addr=511 r_data=511  ← 写满停
+cyc=520   w_addr=511 w_data=512 wea=0 r_addr=0   r_data=512  ← r_addr 回绕
+Final: w_addr=511 w_data=512 wea=0
+```
+
+验证结果：写满 511 后 wea 变 0、w_addr 停住不回绕（说明 `wea && !(&w_addr)` 修复生效）；r_addr 循环 0~511。
+
+> 仿真中一条 `Memory Collision Error at 130ns` 警告：读写同一地址同时发生，BRAM 仿真模型提示，不影响功能，上板 ILA 不会报。
+
+**在 Vivado 里跑**：Flow Navigator → SIMULATION → Run Behavioral Simulation；波形窗口左侧 Scope 展开 `tb_ram_test → u_dut` 可拖出所有内部信号。
+
+---
+
+### Q21. testbench 的语法有哪些？通用模板
+
+**testbench 常用语法（按用途）**
+
+| 用途 | 语法 | 说明 |
+|---|---|---|
+| 时间 | `` `timescale 1ns/1ps `` | 时间单位 / 精度 |
+| 时间 | `#N` | 延迟 N 个时间单位 |
+| 时间 | `@(posedge clk)` | 等时钟上升沿 |
+| 时间 | `wait(cond)` | 等条件为真 |
+| 激励 | `initial begin ... end` | 仿真开始时执行一次 |
+| 激励 | `always #10 clk = ~clk;` | 生成时钟（半周期 10ns） |
+| 打印 | `$display` / `$write` / `$monitor` | 打印 |
+| 打印 | `$time` / `$realtime` | 当前时间 |
+| 结束 | `$finish` / `$stop` | 结束 / 暂停仿真 |
+| 观察 | `u_dut.sig` | 层级引用访问内部信号 |
+| 控制 | `if` / `for` / `while` / `repeat` | 控制流 |
+| 变量 | `integer` | 循环计数 |
+| 复用 | `task ... endtask` | 封装操作步骤 |
+
+**通用模板**
+
+```verilog
+`timescale 1ns / 1ps
+module tb_xxx;
+    reg clk, rst_n;
+    localparam CLK_PERIOD = 20;
+    localparam RST_TIME   = 100;
+    localparam SIM_TIME   = 20000;
+
+    ram_test u_dut (.clk(clk), .rst_n(rst_n));
+
+    initial clk = 1'b0;
+    always #(CLK_PERIOD/2) clk = ~clk;
+
+    initial begin
+        rst_n = 1'b0;
+        $display("tb start @ %0t", $time);
+        #(RST_TIME) rst_n = 1'b1;
+        $display("[%0t] rst_n released", $time);
+        #(SIM_TIME);
+        $display("w_addr=%0d wea=%b", u_dut.w_addr, u_dut.wea);
+        $finish;
+    end
+
+    integer cyc = 0;
+    always @(posedge clk) begin
+        cyc = cyc + 1;
+        if (cyc <= 10) $display("cyc=%0d w_addr=%0d", cyc, u_dut.w_addr);
+    end
+
+    initial begin #(SIM_TIME*2); $display("TIMEOUT"); $finish; end
+endmodule
+```
+
+**六个固定模块**
+
+1. 时钟生成：`initial clk=0; always #10 clk=~clk;`（50MHz 半周期 10ns；100MHz 用 #5）
+2. 复位激励：先拉低，等几个时钟周期（如 #100），再拉高
+3. 打印观察：`$display` 一次性、`always @(posedge clk)` 每拍、`$monitor` 变化时
+4. 循环验证：`repeat(N) @(posedge clk);` / `for` / `while`
+5. 等待事件：`wait(cond)` 比 `#N` 靠谱（不猜时间）
+6. 超时保护：`initial begin #N; $display("TIMEOUT"); $finish; end`
+
+**task 封装**
+
+```verilog
+task do_reset;
+    begin rst_n = 1'b0; #100; rst_n = 1'b1; end
+endtask
+task wait_clks(input integer n);
+    begin repeat(n) @(posedge clk); end
+endtask
+```
+
+**常见踩坑**
+
+| 坑 | 说明 |
+|---|---|
+| 激励用 `=` 不用 `<=` | `<=` 留给 RTL 时序逻辑 |
+| `initial` 块并行执行 | 不是顺序执行 |
+| `$monitor` 挂在时钟上 | 刷屏，只给慢信号用 |
+| 忘 `$finish` | 仿真永不结束 |
+| 没等复位就测 | 等 `rst_n=1` 后几个时钟再观察 |
+| 循环里没等时钟 | 0 时刻算完，无时间流逝 |
+
+**频率换算**：周期 = 1000 ÷ 频率(MHz)；半周期 = 周期 ÷ 2
+
+---
+
+### Q22. 时序约束和引脚约束是什么？怎么写？
+
+**两种约束的区别**
+
+| | 引脚约束 | 时序约束 |
+|---|---|---|
+| 管什么 | 物理位置（哪个 PIN）、电平标准 | 速度/时间要求（时钟多快） |
+| 关键词 | PACKAGE_PIN / IOSTANDARD | create_clock / set_input_delay 等 |
+| 不写后果 | 上板不工作（信号跑到别的引脚） | 无法时序分析，可能跑不到频率 |
+| 仿真需要吗 | 不需要 | 一般不需要（仿真不带时序） |
+| 上板必须吗 | 必须 | 强烈建议 |
+
+**引脚约束（物理约束）**
+
+```tcl
+set_property PACKAGE_PIN U18    [get_ports {clk}]
+set_property IOSTANDARD LVCMOS33 [get_ports {clk}]
+set_property PACKAGE_PIN N15    [get_ports {rst_n}]
+set_property IOSTANDARD LVCMOS33 [get_ports {rst_n}]
+```
+
+硬件板上引脚焊死，引脚约束 = 芯片物理引脚 ↔ Verilog 端口的映射 + 电平标准。
+
+**时序约束**
+
+```tcl
+create_clock -period 20 [get_ports clk]
+```
+
+告诉 Vivado clk 是周期 20ns（50MHz）的时钟；据此判断电路能否跑这么快：
+布线后延迟 15ns < 20ns → 满足；25ns > 20ns → 报 Timing Violation。
+
+**完整建议写法**
+
+```tcl
+# ============ 时序约束 ============
+create_clock -period 20 -name clk [get_ports clk]
+set_false_path -from [get_ports rst_n]   # 异步复位不用时序分析（可选）
+# set_input_delay/-clock clk 2 [get_ports xxx]   有外部器件时加（选填）
+# set_output_delay -clock clk 2 [get_ports yyy]
+
+# ============ 引脚约束 ============
+set_property PACKAGE_PIN U18  [get_ports {clk}]
+set_property IOSTANDARD LVCMOS33 [get_ports {clk}]
+set_property PACKAGE_PIN N15  [get_ports {rst_n}]
+set_property IOSTANDARD LVCMOS33 [get_ports {rst_n}]
+```
+
+**怎么写约束（三种方式）**
+
+1. 手写 XDC 文件：`.srcs/constrs_1/new/xxx.xdc`，每行一条 Tcl 命令，`#` 注释
+2. Vivado GUI：Window → I/O Ports 填 PIN/IOSTANDARD；Timing Constraints 向导生成 create_clock
+3. Tcl Console 直接敲命令后 File→Save Constraints
+
+**常用命令**
+
+时序约束：
+- create_clock：定义时钟
+- create_generated_clock：派生时钟（PLL 自动生成，一般不用手写）
+- set_input_delay / set_output_delay：输入/输出延迟
+- set_false_path：不检查的路径（异步复位等）
+- set_max_delay / set_min_delay / set_multicycle_path
+
+引脚约束：
+- set_property PACKAGE_PIN <引脚> [get_ports <端口>]
+- set_property IOSTANDARD <标准> [get_ports <端口>]
+- SLEW / DRIVE / PULLUP / PULLDOWN / CONFIG_VOLTAGE 等 IO 属性
+
+**ram_test.xdc 现状**
+
+```tcl
+create_clock -period 20 [get_ports clk]                  # 时序约束：50MHz
+set_property IOSTANDARD LVCMOS33 [get_ports {clk}]       # 引脚约束：3.3V
+set_property PACKAGE_PIN U18 [get_ports {clk}]           # 引脚约束：U18
+set_property IOSTANDARD LVCMOS33 [get_ports {rst_n}]     # 引脚约束：3.3V
+set_property PACKAGE_PIN N15 [get_ports {rst_n}]         # 引脚约束：N15
+```
+
+已可用；可选补充 -name clk 和 set_false_path。
+
+**一句话总结**：引脚约束 = 信号连哪个物理引脚、什么电平；时序约束 = 电路频率/时间要求。都在 .xdc 里用 Tcl 写。
