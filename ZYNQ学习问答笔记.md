@@ -38,6 +38,7 @@
 | Q20 | RAM_test 的 testbench 怎么写？仿真能看到哪些信号？ | 仿真 | 2026-12-23 |
 | Q21 | testbench 的语法有哪些？通用模板 | 仿真 | 2026-12-24 |
 | Q22 | 时序约束和引脚约束是什么？怎么写？ | 时序约束 | 2026-12-24 |
+| Q23 | 怎么自己设计 FIFO 并像 IP 一样例化？多文件层级怎么组织？ | Verilog 语法 | 2026-12-24 |
 
 ---
 
@@ -1925,3 +1926,113 @@ set_property PACKAGE_PIN N15 [get_ports {rst_n}]         # 引脚约束：N15
 已可用；可选补充 -name clk 和 set_false_path。
 
 **一句话总结**：引脚约束 = 信号连哪个物理引脚、什么电平；时序约束 = 电路频率/时间要求。都在 .xdc 里用 Tcl 写。
+
+---
+
+### Q23. 怎么自己设计 FIFO 并像 IP 一样例化？多文件层级怎么组织？
+
+**多文件/层级组织**
+
+同一工程所有加入 Sources 的 .v 文件一起编译，所有 module 互相可见（不需要 include）。靠"例化"连接：
+
+```
+fifo_test.srcs/sources_1/new/
+├── my_fifo.v      定义一个 module my_fifo（FIFO 设计）
+└── fifo_test.v    顶层，例化 my_fifo + 产生读写激励
+```
+
+my_fifo.v:
+
+```verilog
+module my_fifo #(parameter WIDTH=8, parameter DEPTH=16, parameter ADDR_W=4)(
+    input clk, rst_n, wr_en, input [WIDTH-1:0] din,
+    input rd_en, output reg [WIDTH-1:0] dout,
+    output full, empty
+);
+```
+
+fifo_test.v:
+
+```verilog
+my_fifo #(.WIDTH(8), .DEPTH(16), .ADDR_W(4)) u_my_fifo (
+    .clk(clk), .rst_n(rst_n), .wr_en(wr_en), .din(din),
+    .rd_en(rd_en), .dout(dout), .full(full), .empty(empty)
+);
+```
+
+机制和例化 IP（ram_ip/rom_ip/ila）完全一样，区别只是 IP 是 Vivado 生成的模块，自己是手写的。
+
+**参数化 = IP 可配置的本质**
+
+`parameter WIDTH/DEPTH/ADDR_W` 在例化时可用 `#(.WIDTH(16), .DEPTH(64))` 改，等价于 IP 配置界面填的参数。
+
+**经典同步 FIFO 设计（已写入 fifo_test 工程 my_fifo.v）**
+
+```verilog
+module my_fifo #(
+    parameter WIDTH  = 8,
+    parameter DEPTH  = 16,        // 必须为 2 的幂
+    parameter ADDR_W = 4          // log2(DEPTH)
+)(
+    input  wire             clk,
+    input  wire             rst_n,
+    input  wire             wr_en,
+    input  wire [WIDTH-1:0] din,
+    input  wire             rd_en,
+    output reg  [WIDTH-1:0] dout,
+    output wire             full,
+    output wire             empty
+);
+    reg [WIDTH-1:0] mem [0:DEPTH-1];
+    reg [ADDR_W:0]  wr_ptr;   // 多 1 位
+    reg [ADDR_W:0]  rd_ptr;
+
+    assign empty = (wr_ptr == rd_ptr);
+    assign full  = (wr_ptr[ADDR_W] != rd_ptr[ADDR_W]) &&
+                   (wr_ptr[ADDR_W-1:0] == rd_ptr[ADDR_W-1:0]);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) wr_ptr <= {(ADDR_W+1){1'b0}};
+        else if (wr_en && !full) begin
+            mem[wr_ptr[ADDR_W-1:0]] <= din;
+            wr_ptr <= wr_ptr + 1'b1;
+        end
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rd_ptr <= {(ADDR_W+1){1'b0}};
+            dout   <= {WIDTH{1'b0}};
+        end
+        else if (rd_en && !empty) begin
+            dout   <= mem[rd_ptr[ADDR_W-1:0]];
+            rd_ptr <= rd_ptr + 1'b1;
+        end
+    end
+endmodule
+```
+
+**设计要点**
+
+| 点 | 说明 |
+|---|---|
+| mem [0:DEPTH-1] | 存储数组，综合为 LUTRAM/BRAM |
+| wr_ptr/rd_ptr 多 1 位 | ADDR_W+1 位，MSB 用于区分满/空 |
+| empty = 指针相等 | 读写指针完全相同即空 |
+| full = 低 ADDR_W 位相同且 MSB 不同 | 指针绕一圈即满 |
+| 写条件 wr_en && !full | 满时不写，防止覆盖 |
+| 读条件 rd_en && !empty | 空时不读，防止读垃圾 |
+| dout <= mem[...] | 同步读，1 拍延迟 |
+
+经典写法来自 Clifford Cummings 的 FIFO 论文。
+
+**当前 fifo_test 工程**
+
+- `my_fifo.v`：自己设计的参数化同步 FIFO（verilator lint 0 警告）
+- `fifo_test.v`：顶层，例化 my_fifo，用计数器产生 前16拍写 / 后16拍读 激励，引出 dout_o/full_o/empty_o/wr_en_o/rd_en_o
+- `fifo_test.xdc`：create_clock 20ns + clk U18 / rst_n N15 / dout_o[0:3] LED 引脚
+- 教程的 `fifo_ip` IP 保留在工程中可对比
+
+**在 Vivado 里加文件**
+
+Sources 面板 → 右键 Design Sources → Add Sources → Create File / Add File。xpr 已登记 my_fifo.v 与 fifo_test.xdc。
