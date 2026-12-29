@@ -1,7 +1,7 @@
 # ZYNQ 学习问答笔记
 
 > 本文件由问答实时整理更新。每提一个问题，答案会归档到这里。
-> 最近更新：2026-12-09
+> 最近更新：2026-12-29
 
 ---
 
@@ -39,6 +39,9 @@
 | Q21 | testbench 的语法有哪些？通用模板 | 仿真 | 2026-12-24 |
 | Q22 | 时序约束和引脚约束是什么？怎么写？ | 时序约束 | 2026-12-24 |
 | Q23 | 怎么自己设计 FIFO 并像 IP 一样例化？多文件层级怎么组织？ | Verilog 语法 | 2026-12-24 |
+| Q24 | RAM IP 和 `reg [W-1:0] mem [0:D-1]` 有什么区别？为什么数组是 `[0:DEPTH-1]` 不是 `[DEPTH-1:0]`？ | Verilog 语法 | 2026-12-25 |
+| Q25 | AXI 的 outstanding 是什么？怎么测线路延迟？outstanding 怎么配？ | AXI 协议 | 2026-12-28 |
+| Q26 | 同步 FIFO 和异步 FIFO 的区别？怎么自己设计一个异步 FIFO 作为 IP 用在项目里？ | 接口/FIFO | 2026-12-29 |
 
 ---
 
@@ -2036,3 +2039,416 @@ endmodule
 **在 Vivado 里加文件**
 
 Sources 面板 → 右键 Design Sources → Add Sources → Create File / Add File。xpr 已登记 my_fifo.v 与 fifo_test.xdc。
+
+---
+
+### Q24. RAM IP 和 `reg [W-1:0] mem [0:D-1]` 有什么区别？为什么数组是 `[0:DEPTH-1]` 不是 `[DEPTH-1:0]`？
+
+**一、RAM IP vs 自己写 reg 数组**
+
+关键：两者是同一类硬件的两种层级。`reg [15:0] mem [0:511];` 经过综合会被工具自动映射成 FPGA 的存储资源（Block RAM 硬核 或 LUTRAM/分布式 RAM）。RAM IP（Block Memory Generator）则是 Vivado 生成好的、参数配置明确的 BRAM 实例。底层都是 BRAM。
+
+| 项 | 自己写 reg mem | RAM IP |
+|---|---|---|
+| 底层 | 自动推断 BRAM/LUTRAM | 明确 BRAM 硬核 |
+| 双端口 | 要自己写两套读写 | 配置即可（Simple Dual Port） |
+| 字节写使能 | 自己拆 | IP 支持 |
+| 输出寄存器 | 自己加 | IP 内置选项 |
+| 写模式 READ_FIRST/WRITE_FIRST/NO_CHANGE | 自己搞清楚 | 可选+文档 |
+| ECC/校验 | 无 | 部分器件支持 |
+| 性质 | 行为描述，靠工具推断 | 明确例化，参数可控 |
+| 代码量 | 少（几行） | 例化 + xci 配置 |
+| 可移植性 | 通用 Verilog，换厂商可行 | 锁死 Xilinx IP |
+
+本实验具体区别：ram_ip 是 Simple Dual Port（A 口写、B 口读，两端口独立）。my_fifo 里的 mem 只是单个数组，写 `mem[wr_ptr] <= din` 和读 `dout <= mem[rd_ptr]` 在同一时钟的 two always 里，是单端口复用写法，不一定生成双口 BRAM；深度 16×8bit 很可能推断为 LUTRAM 而非 BRAM。
+
+选择建议：
+
+| 场景 | 用哪个 |
+|---|---|
+| 学习/通用/要移植 | reg mem 自己写（FIFO 内部适合） |
+| 大容量、明确双口、字节写使能、性能确定 | IP |
+| 教程教 IP 流程 | 保留 IP |
+
+**二、为什么 mem 是 `[0:DEPTH-1]` 而不是 `[DEPTH-1:0]`**
+
+两种括号是不同的东西：
+
+```verilog
+reg [WIDTH-1:0] mem [0:DEPTH-1];
+     └──┬──┘        └──┬──┘
+   元素位宽（向量范围）  数组下标范围
+```
+
+- 向量位宽惯例降序 `[WIDTH-1:0]`：bit7..bit0，高位在左。`[0:7]` 虽合法但极不推荐，易和移位/拼接操作混错。
+- 数组下标惯例升序 `[0:DEPTH-1]`：从 0 开始，像 C 的 arr[0..511]。`mem[15:0]` 也合法（下标 15~0 仍访问 mem[15]..mem[0]），但没人这么写。
+
+| 位置 | 写法 | 方向 | 原因 |
+|---|---|---|---|
+| 向量声明 reg [W-1:0] | 降序 | 高位在左→低位在右 | 位拼接/移位符合直觉 |
+| 数组声明 mem [0:D-1] | 升序 | 下标从 0 开始 | 对应 mem[0]..mem[511] |
+
+示例：`reg [7:0] mem [0:15];` = 16 个 8 位元素；mem[0]..mem[15]，每个 8 位，mem[3][7] 是 mem[3] 最高位。
+
+---
+
+### Q25. AXI 的 outstanding 是什么？怎么测线路延迟？outstanding 怎么配？
+
+**一、Outstanding 是什么**
+
+Outstanding = 已发出请求但还没收到响应的事务数量（in-flight transactions / 未完成请求数）。
+
+```
+Master ──AR──► Slave     在途 1 个
+Master ──AR──► Slave     在途 2 个
+Master ──AR──► Slave     在途 3 个
+Master ◄──R─── Slave     1 个完成，在途剩 2 个
+```
+
+"允许的 outstanding 数" = Master 最多能同时在途多少个请求。
+
+- outstanding=1：发一个必须等响应回来才能发下一个，串行，延迟完全暴露
+- outstanding=4：可以连续发 4 个请求再等，流水线，隐藏延迟
+- outstanding=16：连续发 16 个
+
+为什么重要（带宽利用率）：一次读请求到响应要往返延迟（如 200ns）：
+- outstanding=1：200ns 只传 1 个数据
+- outstanding=16：延迟被 16 个请求分摊，吞吐上来
+
+小事务带宽低的一大原因就是 outstanding 太浅。
+
+**二、怎么知道一条线路上的延迟**
+
+延迟 = 从发出请求到收到响应的往返时间，单位 ns 或时钟周期。
+
+方法1：RTL/testbench 里加时间戳测（最准）
+
+```verilog
+realtime t_req, latency;
+always @(posedge clk) begin
+    if (arvalid && arready) t_req = $realtime;
+    if (rvalid && rready && rlast) begin
+        latency = $realtime - t_req;
+        $display("latency = %0.1f ns", latency);
+    end
+end
+```
+
+方法2：ILA 抓 arvalid/arready 和 rvalid，差值 × 时钟周期 = 延迟（上板时）
+
+方法3：Vivado Report Timing 只能看芯片内逻辑延迟（几十 ns），不含 DDR/外设往返
+
+方法4：查文档/实测典型值
+| 路径 | 典型延迟 |
+|---|---|
+| PL→PL AXI 直连 | 几~十几 ns |
+| PL↔DDR（经 PS HP 口） | 几十~100+ ns |
+| 经 AXI Interconnect | + 若干周期/从机端口 |
+| 外部 DDR 访问 | 100~200 ns |
+
+最靠谱用方法1/2 实测。
+
+**三、Outstanding 怎么配、配多少**
+
+配置位置：
+- AXI Interconnect IP：双击 → Advanced → Read/Write Outstanding / Outstanding Depth
+- DMA IP（AXI DMA/VDMA）：Max Burst Size、通道数、buffer length 等内部参数
+- 自己写 AXI Master：由代码同时发几个请求 + ID 位宽决定
+- PS 端：Zynq7 PS IP 的 PS-PL Configuration / HP Slave Port
+
+公式（AXI_Protocol_Complete_Guide.md 12.3 节）：
+
+```
+理想 outstanding 深度 = 往返延迟 / 单次传输时间
+例：往返延迟 200ns，单次传输 2ns (64字节@500MHz)
+    → 理想 = 200/2 = 100，实际考虑资源选 16~32
+```
+
+带宽利用率经验：深度1→~1%，4→~20%，16→~80%，32→~95%
+
+实际流程：
+1. 测延迟 L
+2. 算单次传输时间 T = Burst字节数 / 频率
+3. 理想深度 = L / T
+4. 实际选 min(理想, 硬件上限)，常见 4/8/16/32
+5. 实测带宽，不够再加深
+
+ID 位宽约束：outstanding 数 ≤ 2^(ID位宽)
+ID 2位→最多4；4位→最多16；8位→最多256
+
+---
+
+### Q26. 同步 FIFO 和异步 FIFO 的区别？怎么自己设计一个异步 FIFO 作为 IP 用在项目里？
+
+**一、同步 FIFO 和异步 FIFO 的区别**
+
+一句话：**同步 FIFO 只有一个时钟；异步 FIFO 有两个独立时钟（写时钟 wr_clk、读时钟 rd_clk），核心要解决跨时钟域指针比较和存储数据传递问题。**
+
+| 对比项 | 同步 FIFO | 异步 FIFO |
+|---|---|---|
+| 时钟 | 读写共用一个 clk | 写 wr_clk、读 rd_clk，互相异步 |
+| 指针比较 | 直接比较 wr_ptr/rd_ptr | 不能直接比较，必须跨时钟域同步 |
+| 指针编码 | 普通二进制 | 通常用格雷码（Gray code） |
+| 空/满判断 | 同域直接判断 | 写域用同步后的读指针判满，读域用同步后的写指针判空 |
+| 存储 | 单时钟写、单时钟读 | 写口归 wr_clk，读口归 rd_clk，需双时钟 BRAM/双口 RAM |
+| 设计难度 | 低 | 高（CDC、亚稳态、格雷码、同步延迟） |
+| 典型用途 | 同域流水线缓冲 | 跨时钟域数据传递（如 50MHz 到 100MHz） |
+
+**为什么异步 FIFO 必须处理跨时钟域**
+
+假设写时钟 50MHz，读时钟 100MHz。写指针 wr_ptr 由 wr_clk 驱动，直接拿去读时钟域比较 empty，因为两个时钟沿没有固定相位关系，wr_ptr 可能在读时钟采样时刚好变化，读到的值不确定（亚稳态）。所以必须先把 wr_ptr 用两级触发器同步到 rd_clk 域再用。
+
+同理，读指针 rd_ptr 要同步到 wr_clk 域后，才能用来判断 full。
+
+**二、异步 FIFO 的核心设计原理**
+
+1. **格雷码指针**
+
+二进制指针加 1 时可能多位同时翻转（如 011->100 三位变），跨时钟域采样时可能采到中间错误值。格雷码相邻值只有 1 位变化，跨时钟域采样时要么是旧值、要么是新值，不会出现错误中间值。
+
+二进制转格雷码：
+
+```
+gray = binary ^ (binary >> 1)
+```
+
+**2. 指针多 1 位**
+
+和同步 FIFO 一样，指针位宽 ADDR_W+1，最高位用于区分满/空。但异步 FIFO 满/空判断在格雷码下变成：
+
+- **空**：wr_ptr_gray == rd_ptr_gray（同步到读域的写指针和读指针相等）
+- **满**：高两位相反，其余位相同。即：
+  `wr_ptr_gray[N:N-1] != ~rd_ptr_gray[N:N-1]`（N=ADDR_W）且低位相同
+
+写成 Verilog：
+
+```verilog
+// 空（读时钟域）
+assign empty = (wr_ptr_gray_sync2_rd == rd_ptr_gray);
+
+// 满（写时钟域）
+assign full = (wr_ptr_gray[ADDR_W:ADDR_W-1] == ~rd_ptr_gray_sync2_wr[ADDR_W:ADDR_W-1]) &&
+              (wr_ptr_gray[ADDR_W-2:0] == rd_ptr_gray_sync2_wr[ADDR_W-2:0]);
+```
+
+注意：满判断的同步读指针是读域指针同步到写域的结果；空判断的同步写指针是写域指针同步到读域的结果。两边都不能直接用对方域的原指针。
+
+**3. 两级同步器**
+
+跨时钟域指针必须打两拍（two-flop synchronizer）：
+
+```verilog
+always @(posedge rd_clk or negedge rst_n) begin
+    if (!rst_n) begin
+        wr_ptr_gray_rd_ff1 <= 0;
+        wr_ptr_gray_rd_sync <= 0;
+    end else begin
+        wr_ptr_gray_rd_ff1  <= wr_ptr_gray;
+        wr_ptr_gray_rd_sync <= wr_ptr_gray_rd_ff1;
+    end
+end
+```
+
+写域同步 rd_ptr_gray 同理。
+
+**4. 存储部分**
+
+异步 FIFO 的 mem 必须是**双时钟存储**：写端用 wr_clk 写，读端用 rd_clk 读。Verilog 写法：
+
+```verilog
+reg [WIDTH-1:0] mem [0:DEPTH-1];
+
+always @(posedge wr_clk) begin
+    if (wr_en && !full)
+        mem[wr_ptr[ADDR_W-1:0]] <= din;
+end
+
+always @(posedge rd_clk) begin
+    if (rd_en && !empty)
+        dout <= mem[rd_ptr[ADDR_W-1:0]];
+end
+```
+
+综合工具看到这种"一端 wr_clk 写、一端 rd_clk 读"的 reg 数组，通常会推断成简单双口 BRAM（Simple Dual Port BRAM）。但要注意：
+
+- 为了稳定推断 BRAM，最好给数组加 `(* ram_style = "block" *)` 属性，并避免复位整个 mem。
+- 异步 FIFO 的读写地址都可能跨时钟域变化，Vivado 会对这块做 CDC 检查。用 BRAM 原语或 IP 是最稳的；用 reg 数组推断有可能生成 LUTRAM，LUTRAM 不能直接双时钟，仿真能过但综合/实现可能出问题或报错。
+
+**三、完整异步 FIFO 代码**
+
+```verilog
+`timescale 1ns / 1ps
+module async_fifo #(
+    parameter WIDTH  = 8,
+    parameter DEPTH  = 16,
+    parameter ADDR_W = 4
+)(
+    input  wire             wr_clk,
+    input  wire             wr_rst_n,
+    input  wire             wr_en,
+    input  wire [WIDTH-1:0] din,
+    output wire             full,
+
+    input  wire             rd_clk,
+    input  wire             rd_rst_n,
+    input  wire             rd_en,
+    output reg  [WIDTH-1:0] dout,
+    output wire             empty
+);
+
+    reg [WIDTH-1:0] mem [0:DEPTH-1];
+
+    reg [ADDR_W:0] wr_ptr_bin, rd_ptr_bin;
+    reg [ADDR_W:0] wr_ptr_gray, rd_ptr_gray;
+
+    // 跨时钟域同步寄存器
+    reg [ADDR_W:0] rd_ptr_gray_sync1_wr, rd_ptr_gray_sync2_wr;
+    reg [ADDR_W:0] wr_ptr_gray_sync1_rd, wr_ptr_gray_sync2_rd;
+
+    // 二进制转格雷码
+    wire [ADDR_W:0] wr_ptr_bin_next = wr_ptr_bin + ((wr_en && !full)  ? {{ADDR_W{1'b0}}, 1'b1} : {(ADDR_W+1){1'b0}});
+    wire [ADDR_W:0] rd_ptr_bin_next = rd_ptr_bin + ((rd_en && !empty) ? {{ADDR_W{1'b0}}, 1'b1} : {(ADDR_W+1){1'b0}});
+    wire [ADDR_W:0] wr_ptr_gray_next = wr_ptr_bin_next ^ (wr_ptr_bin_next >> 1);
+    wire [ADDR_W:0] rd_ptr_gray_next = rd_ptr_bin_next ^ (rd_ptr_bin_next >> 1);
+
+    // ---------------- 写时钟域 ----------------
+    assign full = (wr_ptr_gray[ADDR_W:ADDR_W-1] == ~rd_ptr_gray_sync2_wr[ADDR_W:ADDR_W-1]) &&
+                  (wr_ptr_gray[ADDR_W-2:0] == rd_ptr_gray_sync2_wr[ADDR_W-2:0]);
+
+    always @(posedge wr_clk or negedge wr_rst_n) begin
+        if (!wr_rst_n) begin
+            wr_ptr_bin  <= {(ADDR_W+1){1'b0}};
+            wr_ptr_gray <= {(ADDR_W+1){1'b0}};
+        end else begin
+            wr_ptr_bin  <= wr_ptr_bin_next;
+            wr_ptr_gray <= wr_ptr_gray_next;
+        end
+    end
+
+    always @(posedge wr_clk) begin
+        if (wr_en && !full)
+            mem[wr_ptr_bin[ADDR_W-1:0]] <= din;
+    end
+
+    // 读指针同步到写时钟域
+    always @(posedge wr_clk or negedge wr_rst_n) begin
+        if (!wr_rst_n) begin
+            rd_ptr_gray_sync1_wr <= {(ADDR_W+1){1'b0}};
+            rd_ptr_gray_sync2_wr <= {(ADDR_W+1){1'b0}};
+        end else begin
+            rd_ptr_gray_sync1_wr <= rd_ptr_gray;
+            rd_ptr_gray_sync2_wr <= rd_ptr_gray_sync1_wr;
+        end
+    end
+
+    // ---------------- 读时钟域 ----------------
+    assign empty = (wr_ptr_gray_sync2_rd == rd_ptr_gray);
+
+    always @(posedge rd_clk or negedge rd_rst_n) begin
+        if (!rd_rst_n) begin
+            rd_ptr_bin  <= {(ADDR_W+1){1'b0}};
+            rd_ptr_gray <= {(ADDR_W+1){1'b0}};
+        end else begin
+            rd_ptr_bin  <= rd_ptr_bin_next;
+            rd_ptr_gray <= rd_ptr_gray_next;
+        end
+    end
+
+    always @(posedge rd_clk or negedge rd_rst_n) begin
+        if (!rd_rst_n)
+            dout <= {WIDTH{1'b0}};
+        else if (rd_en && !empty)
+            dout <= mem[rd_ptr_bin[ADDR_W-1:0]];
+    end
+
+    // 写指针同步到读时钟域
+    always @(posedge rd_clk or negedge rd_rst_n) begin
+        if (!rd_rst_n) begin
+            wr_ptr_gray_sync1_rd <= {(ADDR_W+1){1'b0}};
+            wr_ptr_gray_sync2_rd <= {(ADDR_W+1){1'b0}};
+        end else begin
+            wr_ptr_gray_sync1_rd <= wr_ptr_gray;
+            wr_ptr_gray_sync2_rd <= wr_ptr_gray_sync1_rd;
+        end
+    end
+
+endmodule
+```
+
+注意：上面是经典双口异步 FIFO 的写法。写指针的 next 由 wr_en && !full 决定，读指针 next 由 rd_en && !empty 决定；两边的 full/empty 都是"滞后"的信号，因为对端指针要经过两级同步器才能看到，这会导致异步 FIFO 实际可用深度略小于 DEPTH（最多 DEPTH-2 左右），这是异步 FIFO 的正常代价。
+
+**四、怎么把它当 IP 一样用在项目里**
+
+和 Q23 的同步 FIFO 完全一样的流程：
+
+1. 在 Vivado 工程 Sources 里 Add Sources → Create File，文件名 `async_fifo.v`，把上面代码放进去。
+2. 顶层文件里例化：
+```verilog
+async_fifo #(
+    .WIDTH  (8),
+    .DEPTH  (16),
+    .ADDR_W (4)
+) u_async_fifo (
+    .wr_clk  (wr_clk),
+    .wr_rst_n(wr_rst_n),
+    .wr_en   (wr_en),
+    .din     (din),
+    .full    (full),
+    .rd_clk  (rd_clk),
+    .rd_rst_n(rd_rst_n),
+    .rd_en   (rd_en),
+    .dout    (dout),
+    .empty   (empty)
+);
+```
+3. 时钟约束：两个时钟都要 create_clock，比如：
+```tcl
+create_clock -period 20.000 -name wr_clk [get_ports wr_clk]
+create_clock -period 10.000 -name rd_clk [get_ports rd_clk]
+```
+4. 引脚约束按实际管脚加。
+5. 顶层激励/testbench 中两个时钟独立产生，读写速率不同，验证跨时钟域工作是否正常。
+
+**五、用 reg 数组还是 BRAM 原语？**
+
+| 方案 | 优缺点 |
+|---|---|
+| reg 数组 + 综合推断 | 代码简单，可移植；但时钟域跨接不稳时可能推断失败或结果不理想；小深度易推断为 LUTRAM，LUTRAM 不宜双时钟 |
+| 例化 Xilinx `blk_mem_gen` 配置成 Simple Dual Port、独立时钟 | 容量大、稳定、时序好；多一个 IP 依赖，但更接近真实项目 |
+| 用 Xilinx FIFO Generator IP | 功能全（异步 FIFO、FWFT、almost_full/empty 等），但 Vivado 生成网表不可读，学习时可以对比自己的实现 |
+
+建议学习时先自己写 `async_fifo.v` 跑仿真（用两个不同频率时钟），理解原理；项目里要稳定、要时序收敛时，大容量异步 FIFO 可以用 BRAM 做存储 + 自己写格雷码指针逻辑，或者直接用 FIFO Generator 的 Independent Clocks 模式。
+
+**六、同步 vs 异步怎么选**
+
+| 场景 | 选择 |
+|---|---|
+| 同一个时钟域缓冲数据 | 同步 FIFO |
+| 跨时钟域传数据，比如 50MHz 采集 → 100MHz 处理 | 异步 FIFO |
+| 速率匹配、突发吸收 | 异步 FIFO 也可以，只要读写时钟不同 |
+| 需要 almost_full / almost_empty / 可编程满 | FIFO Generator IP 或自己扩展 |
+
+**七、常见坑**
+
+1. 直接用不经过两级同步的 wr_ptr 判 empty，或者用二进制指针判满/空 —— 跨时钟域比较会错。
+2. 用二进制指针做同步 —— 多位翻转导致采到非法中间态；必须用格雷码。
+3. 满判断只比较多一位（以为是同步 FIFO 的 full 逻辑）—— 异步 FIFO 用格雷码时满判断是"高两位相反"。
+4. 读写复位不同步或只复位一边 —— 建议两边复位同时释放或按各自时钟域释放，否则 FIFO 状态不确定。
+5. reg 数组被综合成 LUTRAM 却用于双时钟 —— 需检查综合报告，用 BRAM 属性或换 BRAM IP。
+6. 读数据输出打拍时机：本设计 dout 是同步读 1 拍延迟；若项目需要 FWFT（First Word Fall Through，空时输出也有数据），需要额外设计输出寄存器/预取。
+
+**八、在 fifo_test 工程里的落地文件**
+
+| 文件 | 说明 |
+|---|---|
+| `workspace/fifo_test/fifo_test.srcs/sources_1/new/async_fifo.v` | 自己设计的异步 FIFO，参数 WIDTH/DEPTH/ADDR_W，Verilator lint 0 警告 |
+| `workspace/fifo_test/fifo_test.srcs/sim_1/new/tb_async_fifo.v` | testbench：wr_clk 50MHz / rd_clk ~142.8MHz（故意非整数倍异步），写 100 个数据、读端校验顺序 |
+
+已用 Vivado 2024.1 xsim 仿真验证通过（写 100 个、读 100 个、0 错误）。testbench 的关键点在读端验证：因为 dout 是同步读 1 拍延迟，检查数据时要对"上一拍读使能且非空"的那一拍对应的 dout 进行比对。
+
+上板/综合时记得：
+
+- 顶层两个时钟都要加 create_clock，并加 `set_clock_groups -asynchronous -group wr_clk -group rd_clk`（告诉工具两个时钟异步，不做跨域时序分析）
+- 可用 `report_cdc` 检查跨时钟域路径是否只剩两级同步器
+- 先用小深度（16×8）仿真学原理，项目里需要大容量时把 mem 换成 Block Memory Generator（Simple Dual Port、独立时钟）或直接用 FIFO Generator 的 Independent Clocks 模式对比。
+
